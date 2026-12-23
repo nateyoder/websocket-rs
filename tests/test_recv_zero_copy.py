@@ -26,6 +26,10 @@ OP_BINARY = 0x2
 BIG = 8192
 # Below it, so these take the copying path.
 SMALL = 64
+# Python 3.12's time.time_ns() on Windows advances in 15.6 ms ticks, so it can lag the
+# precise clock behind read_time_ns by one. Sleeps must be comfortably longer.
+CLOCK_TICK_NS = 16_000_000
+LONGER_THAN_A_TICK = 0.1
 
 
 def data_frame(payload):
@@ -192,10 +196,10 @@ async def test_read_time_is_the_read_and_not_the_recv():
         before = time.time_ns()
         feed(ws, data_frame(b"first") + data_frame(b"second"))
         after = time.time_ns()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(LONGER_THAN_A_TICK)
         first, second = await drain(ws, 2)
 
-        assert before <= first.read_time_ns <= after
+        assert before <= first.read_time_ns <= after + CLOCK_TICK_NS
         assert second.read_time_ns == first.read_time_ns
     finally:
         ws.close()
@@ -206,12 +210,12 @@ async def test_split_message_takes_the_time_of_the_read_that_completes_it():
     try:
         frame = data_frame(b"x" * SMALL)
         feed(ws, frame[:10])
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(LONGER_THAN_A_TICK)
         before = time.time_ns()
         feed(ws, frame[10:])
 
         (message,) = await drain(ws, 1)
-        assert before <= message.read_time_ns <= time.time_ns()
+        assert before <= message.read_time_ns <= time.time_ns() + CLOCK_TICK_NS
     finally:
         ws.close()
 
@@ -220,12 +224,12 @@ async def test_fragmented_message_takes_the_time_of_its_final_fragment():
     ws, _stub = await connect_over_stub()
     try:
         feed(ws, bytes([OP_BINARY, 1]) + b"a")
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(LONGER_THAN_A_TICK)
         before = time.time_ns()
         feed(ws, bytes([0x80, 1]) + b"b")
 
         (message,) = await drain(ws, 1)
         assert bytes(message) == b"ab"
-        assert before <= message.read_time_ns <= time.time_ns()
+        assert before <= message.read_time_ns <= time.time_ns() + CLOCK_TICK_NS
     finally:
         ws.close()

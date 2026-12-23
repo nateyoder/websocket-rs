@@ -281,6 +281,7 @@ async def test_tls_answers_a_server_ping(backend, certs):
 
 @pytest.mark.parametrize("backend", BACKENDS)
 async def test_tls_messages_carry_their_read_time(backend, certs):
+    """The upper bound allows one 16 ms tick of Python 3.12's Windows clock."""
     cert, key, ca_cert = certs
 
     async def reply(ws):
@@ -293,7 +294,7 @@ async def test_tls_messages_carry_their_read_time(backend, certs):
             before = time.time_ns()
             ws.send("ping")
             message = await asyncio.wait_for(ws.recv(), RECV_TIMEOUT)
-            assert before <= message.read_time_ns <= time.time_ns()
+            assert before <= message.read_time_ns <= time.time_ns() + 16_000_000
         finally:
             ws.close()
 
