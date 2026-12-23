@@ -15,6 +15,7 @@ is trivially true, so it must not be used in this file.
 """
 
 import asyncio
+import time
 
 import pytest
 
@@ -180,5 +181,51 @@ async def test_retained_message_survives_a_frame_reassembled_from_small_chunks()
             feed(ws, frame[start : start + 997])
         assert bytes(await asyncio.wait_for(ws.recv(), 5)) == big
         assert bytes(held) == first, "a retained payload was overwritten during reassembly"
+    finally:
+        ws.close()
+
+
+async def test_read_time_is_the_read_and_not_the_recv():
+    """Messages one read completes share its time, however late they are taken."""
+    ws, _stub = await connect_over_stub()
+    try:
+        before = time.time_ns()
+        feed(ws, data_frame(b"first") + data_frame(b"second"))
+        after = time.time_ns()
+        await asyncio.sleep(0.02)
+        first, second = await drain(ws, 2)
+
+        assert before <= first.read_time_ns <= after
+        assert second.read_time_ns == first.read_time_ns
+    finally:
+        ws.close()
+
+
+async def test_split_message_takes_the_time_of_the_read_that_completes_it():
+    ws, _stub = await connect_over_stub()
+    try:
+        frame = data_frame(b"x" * SMALL)
+        feed(ws, frame[:10])
+        await asyncio.sleep(0.02)
+        before = time.time_ns()
+        feed(ws, frame[10:])
+
+        (message,) = await drain(ws, 1)
+        assert before <= message.read_time_ns <= time.time_ns()
+    finally:
+        ws.close()
+
+
+async def test_fragmented_message_takes_the_time_of_its_final_fragment():
+    ws, _stub = await connect_over_stub()
+    try:
+        feed(ws, bytes([OP_BINARY, 1]) + b"a")
+        await asyncio.sleep(0.02)
+        before = time.time_ns()
+        feed(ws, bytes([0x80, 1]) + b"b")
+
+        (message,) = await drain(ws, 1)
+        assert bytes(message) == b"ab"
+        assert before <= message.read_time_ns <= time.time_ns()
     finally:
         ws.close()

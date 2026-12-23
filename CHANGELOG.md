@@ -19,6 +19,14 @@ identifies the fork; the import name stays `websocket_rs`.
 tracks only the upstream base, since Cargo requires semver and semver cannot
 express `.postN`.
 
+## [Unreleased]
+
+### Added
+
+- **`WSMessage.read_time_ns`**, the wall-clock time of the socket read that
+  completed the message. A consumer that falls behind can still tell when each
+  message reached the process.
+
 ## [0.7.10.post3] - 2026-09-26
 
 ### Added

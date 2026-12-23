@@ -27,6 +27,16 @@ class WSMessage:
     ``bytes(msg)`` is the only operation that forces a copy.
     """
 
+    @property
+    def read_time_ns(self) -> int:
+        """Wall-clock Unix time in nanoseconds of the socket read that completed
+        this message, taken before TLS decryption and frame parsing.
+
+        Messages completed by one read share a value. It excludes any time the
+        message then waited for ``recv()``, but includes time the bytes waited
+        in the kernel before the event loop read them. It is not monotonic.
+        """
+
     def __len__(self) -> int: ...
     def __bytes__(self) -> bytes: ...
     def __getitem__(self, key: int | slice) -> int | bytes: ...

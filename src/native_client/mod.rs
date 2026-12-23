@@ -136,6 +136,7 @@ fn connect<'py>(
             recv_buf: BytesMut::new(),
             zero_copy_min,
             next_frame_needed: None,
+            read_time_ns: 0,
             write_queue: VecDeque::new(),
             loop_ref: None,
             transport_write: None,

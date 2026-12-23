@@ -13,6 +13,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -274,6 +275,25 @@ async def test_tls_answers_a_server_ping(backend, certs):
         ws = await connect(peer.url, connect_timeout=10, **_backend_kwargs(backend, ca_cert))
         try:
             assert bytes(await asyncio.wait_for(ws.recv(), RECV_TIMEOUT)) == b"ponged"
+        finally:
+            ws.close()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_tls_messages_carry_their_read_time(backend, certs):
+    cert, key, ca_cert = certs
+
+    async def reply(ws):
+        await ws.send(await ws.recv())
+        await ws.wait_closed()
+
+    async with _Peer(cert, key, handler=reply) as peer:
+        ws = await connect(peer.url, connect_timeout=10, **_backend_kwargs(backend, ca_cert))
+        try:
+            before = time.time_ns()
+            ws.send("ping")
+            message = await asyncio.wait_for(ws.recv(), RECV_TIMEOUT)
+            assert before <= message.read_time_ns <= time.time_ns()
         finally:
             ws.close()
 

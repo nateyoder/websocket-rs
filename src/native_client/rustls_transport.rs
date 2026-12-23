@@ -308,6 +308,9 @@ impl RustlsTransport {
         if self.state.borrow().closing {
             return Ok(());
         }
+        if let Some(inner) = self.state.borrow().inner.as_ref() {
+            inner.borrow(py).mark_read();
+        }
         let decoded: PyResult<()> = (|| {
             let mut st = self.state.borrow_mut();
             let mut input = data;

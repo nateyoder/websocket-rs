@@ -2,6 +2,7 @@
 //! share, send-side control-frame encoding, and zero-copy receive helpers.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use flate2::{Compress, Compression, FlushCompress};
@@ -167,6 +168,9 @@ pub(crate) struct State {
     /// can't possibly produce a frame — relevant under TLS where a single
     /// large WS frame is delivered as ~128 × 16 KB asyncio callbacks.
     pub(crate) next_frame_needed: Option<usize>,
+    /// Wall-clock time (Unix ns) at which the event loop handed over the most
+    /// recent socket read. Copied onto every message that read completes.
+    pub(crate) read_time_ns: i64,
     /// Frames buffered while paused; drained on resume_writing.
     pub(crate) write_queue: VecDeque<Py<PyBytes>>,
     /// Cached reference to the asyncio loop — avoids `asyncio.get_running_loop()`
@@ -436,12 +440,20 @@ pub(crate) fn pybytes_zero_copy_slice<'py>(
 #[pyclass(name = "WSMessage", module = "websocket_rs.native_client", frozen)]
 pub(crate) struct WSMessage {
     data: Bytes,
+    read_time_ns: i64,
 }
 
 #[pymethods]
 impl WSMessage {
     fn __len__(&self) -> usize {
         self.data.len()
+    }
+
+    /// Wall-clock time, in nanoseconds since the Unix epoch, at which the
+    /// event loop handed over the socket read that completed this message.
+    #[getter]
+    fn read_time_ns(&self) -> i64 {
+        self.read_time_ns
     }
 
     fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -719,6 +731,7 @@ impl NativeClient {
     }
 
     fn data_received<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>) -> PyResult<()> {
+        self.mark_read();
         // Try PyBytes zero-copy fast path (asyncio.Protocol gives PyBytes which
         // is immutable, so wrapping its buffer as a Bytes owner avoids the
         // per-frame memcpy). Fall back to slice extraction otherwise.
@@ -1399,6 +1412,16 @@ impl NativeClient {
 
 // Helpers (non-pymethod)
 impl NativeClient {
+    /// Record that the event loop has just handed over a socket read. Every
+    /// transport calls this before decrypting or parsing, so the time excludes
+    /// that work.
+    pub(super) fn mark_read(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as i64);
+        self.state.borrow_mut().read_time_ns = now;
+    }
+
     /// True when frames arriving now are frame-aligned: handshake done,
     /// nothing parked in `buf`, no fragment assembly in flight. Only then
     /// may a caller scan incoming bytes directly instead of parking them.
@@ -1461,7 +1484,14 @@ impl NativeClient {
                             )
                         }
                     };
-                    let msg = Py::new(py, WSMessage { data: payload })?;
+                    let read_time_ns = state.read_time_ns;
+                    let msg = Py::new(
+                        py,
+                        WSMessage {
+                            data: payload,
+                            read_time_ns,
+                        },
+                    )?;
                     Self::deliver_message(py, &mut state, msg)?;
                 }
                 OP_PING => {
@@ -1672,6 +1702,7 @@ impl NativeClient {
     }
 
     fn buffer_updated_impl(&self, py: Python<'_>, nbytes: usize) -> PyResult<()> {
+        self.mark_read();
         let received = {
             let mut st = self.state.borrow_mut();
             // SAFETY: the loop wrote exactly `nbytes` into the spare capacity
@@ -1756,7 +1787,14 @@ impl NativeClient {
     fn handle_protocol_event(&self, py: Python<'_>, event: ProtocolEvent) -> PyResult<EventFlow> {
         match event {
             ProtocolEvent::Message(payload) => {
-                let message = Py::new(py, WSMessage { data: payload })?;
+                let read_time_ns = self.state.borrow().read_time_ns;
+                let message = Py::new(
+                    py,
+                    WSMessage {
+                        data: payload,
+                        read_time_ns,
+                    },
+                )?;
                 let pending = {
                     let mut state = self.state.borrow_mut();
                     if state.on_message.is_some() {
