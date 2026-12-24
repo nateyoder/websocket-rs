@@ -171,6 +171,8 @@ pub(crate) struct State {
     /// Wall-clock time (Unix ns) at which the event loop handed over the most
     /// recent socket read. Copied onto every message that read completes.
     pub(crate) read_time_ns: i64,
+    /// Kernel arrival time of the packet that completed the current TLS record.
+    pub(crate) arrival_time_ns: Option<i64>,
     /// Frames buffered while paused; drained on resume_writing.
     pub(crate) write_queue: VecDeque<Py<PyBytes>>,
     /// Cached reference to the asyncio loop — avoids `asyncio.get_running_loop()`
@@ -441,6 +443,7 @@ pub(crate) fn pybytes_zero_copy_slice<'py>(
 pub(crate) struct WSMessage {
     data: Bytes,
     read_time_ns: i64,
+    arrival_time_ns: Option<i64>,
 }
 
 #[pymethods]
@@ -451,6 +454,11 @@ impl WSMessage {
 
     /// Wall-clock time, in nanoseconds since the Unix epoch, at which the
     /// event loop handed over the socket read that completed this message.
+    #[getter]
+    fn arrival_time_ns(&self) -> Option<i64> {
+        self.arrival_time_ns
+    }
+
     #[getter]
     fn read_time_ns(&self) -> i64 {
         self.read_time_ns
@@ -1485,11 +1493,13 @@ impl NativeClient {
                         }
                     };
                     let read_time_ns = state.read_time_ns;
+                    let arrival_time_ns = state.arrival_time_ns;
                     let msg = Py::new(
                         py,
                         WSMessage {
                             data: payload,
                             read_time_ns,
+                            arrival_time_ns,
                         },
                     )?;
                     Self::deliver_message(py, &mut state, msg)?;
@@ -1788,11 +1798,13 @@ impl NativeClient {
         match event {
             ProtocolEvent::Message(payload) => {
                 let read_time_ns = self.state.borrow().read_time_ns;
+                let arrival_time_ns = self.state.borrow().arrival_time_ns;
                 let message = Py::new(
                     py,
                     WSMessage {
                         data: payload,
                         read_time_ns,
+                        arrival_time_ns,
                     },
                 )?;
                 let pending = {

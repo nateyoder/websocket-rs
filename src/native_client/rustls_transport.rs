@@ -23,6 +23,8 @@ struct State {
     read_paused: bool,
     peer_closed: bool,
     terminal_error: Option<Py<PyAny>>,
+    #[cfg(target_os = "linux")]
+    arrivals: Option<(super::arrival::ArrivalTap, super::arrival::Records)>,
 }
 
 const MAX_PENDING_PLAINTEXT: usize = 1024 * 1024;
@@ -50,7 +52,12 @@ impl RustlsTransport {
         inner: Py<NativeClient>,
         host: String,
         ca_file: Option<String>,
+        packet_times: bool,
     ) -> PyResult<Self> {
+        #[cfg(not(target_os = "linux"))]
+        if packet_times {
+            return Err(PyValueError::new_err("packet_times requires Linux"));
+        }
         let config = if let Some(path) = ca_file {
             let pem = std::fs::read(path).map_err(io_error)?;
             let mut roots = rustls::RootCertStore::empty();
@@ -93,8 +100,116 @@ impl RustlsTransport {
                 read_paused: false,
                 peer_closed: false,
                 terminal_error: None,
+                #[cfg(target_os = "linux")]
+                arrivals: if packet_times {
+                    let tap = super::arrival::ArrivalTap::open()?;
+                    Some((tap, Default::default()))
+                } else {
+                    None
+                },
             }),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn receive_records(&self, py: Python<'_>, mut data: &[u8]) -> PyResult<()> {
+        if let Some((tap, _)) = self.state.borrow_mut().arrivals.as_mut() {
+            tap.poll();
+        }
+        while !data.is_empty() && !self.state.borrow().closing {
+            let (used, arrival) = {
+                let mut st = self.state.borrow_mut();
+                let (tap, records) = st.arrivals.as_mut().unwrap();
+                let (used, complete) = records.next(data);
+                (
+                    used,
+                    if complete {
+                        tap.arrival_at(records.offset)
+                    } else {
+                        None
+                    },
+                )
+            };
+            if let Some(inner) = self.state.borrow().inner.as_ref() {
+                inner.borrow(py).state.borrow_mut().arrival_time_ns = arrival;
+            }
+            self.receive(py, &data[..used])?;
+            data = &data[used..];
+        }
+        Ok(())
+    }
+
+    fn receive(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        let decoded: PyResult<()> = (|| {
+            let mut st = self.state.borrow_mut();
+            let mut input = data;
+            // Kept at its high-water length, never cleared: `read_to_end` treats
+            // spare capacity as uninitialised and zeroes it on every call, which
+            // profiling showed as a full-size memset per message. Reading into
+            // an already-initialised slice with a separate used-length skips it.
+            let mut peer_closed = false;
+            while !input.is_empty() {
+                let n = st.tls.read_tls(&mut input).map_err(io_error)?;
+                if n == 0 {
+                    break;
+                }
+                let io = st.tls.process_new_packets().map_err(|e| {
+                    if matches!(e, rustls::Error::InvalidCertificate(_)) {
+                        match py
+                            .import("ssl")
+                            .and_then(|m| m.getattr("SSLCertVerificationError"))
+                            .and_then(|t| t.call1((e.to_string(),)))
+                        {
+                            Ok(value) => PyErr::from_value(value),
+                            Err(error) => error,
+                        }
+                    } else {
+                        PyConnectionError::new_err(e.to_string())
+                    }
+                })?;
+                peer_closed |= io.peer_has_closed();
+                // rustls reports exactly how much plaintext is ready, so the
+                // destination can be sized once and filled with a plain read
+                // rather than grown-and-zeroed by read_to_end.
+                let want = io.plaintext_bytes_to_read();
+                if want > 0 {
+                    let pending = st.plaintext.len() - st.plaintext_used;
+                    ensure_pending_plaintext_capacity(pending, want)?;
+                    if st.plaintext_used > 0 {
+                        let used = st.plaintext_used;
+                        st.plaintext.copy_within(used.., 0);
+                        st.plaintext.truncate(pending);
+                        st.plaintext_used = 0;
+                    }
+                    let start = st.plaintext.len();
+                    st.plaintext.resize(start + want, 0);
+                    // `read` rather than `read_exact`: a short read advances
+                    // `used` by exactly what was copied, and the remainder is
+                    // re-reported by the next `plaintext_bytes_to_read()`, so
+                    // no already-consumed plaintext can be dropped.
+                    let read = {
+                        let State { tls, plaintext, .. } = &mut *st;
+                        tls.reader().read(&mut plaintext[start..start + want])
+                    };
+                    match read {
+                        Ok(n) => st.plaintext.truncate(start + n),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+            }
+            if peer_closed {
+                st.peer_closed = true;
+            }
+            Ok(())
+        })();
+        match decoded {
+            Ok(()) => (),
+            Err(e) => return self.fail(py, e),
+        }
+        self.flush(py)?;
+        self.drain_plaintext(py)?;
+        self.finish_peer_close(py)
     }
 
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
@@ -294,6 +409,17 @@ impl RustlsTransport {
     fn connection_made(slf: PyRef<'_, Self>, py: Python<'_>, transport: Py<PyAny>) -> PyResult<()> {
         let inner = {
             let mut st = slf.state.borrow_mut();
+            #[cfg(target_os = "linux")]
+            if let Some((tap, _)) = st.arrivals.as_mut() {
+                let port = |name: &str| -> PyResult<u16> {
+                    transport
+                        .bind(py)
+                        .call_method1("get_extra_info", (name,))?
+                        .get_item(1)?
+                        .extract()
+                };
+                tap.bind_ports(port("sockname")?, port("peername")?)?;
+            }
             st.transport = Some(transport);
             st.inner.as_ref().unwrap().clone_ref(py)
         };
@@ -311,76 +437,11 @@ impl RustlsTransport {
         if let Some(inner) = self.state.borrow().inner.as_ref() {
             inner.borrow(py).mark_read();
         }
-        let decoded: PyResult<()> = (|| {
-            let mut st = self.state.borrow_mut();
-            let mut input = data;
-            // Kept at its high-water length, never cleared: `read_to_end` treats
-            // spare capacity as uninitialised and zeroes it on every call, which
-            // profiling showed as a full-size memset per message. Reading into
-            // an already-initialised slice with a separate used-length skips it.
-            let mut peer_closed = false;
-            while !input.is_empty() {
-                let n = st.tls.read_tls(&mut input).map_err(io_error)?;
-                if n == 0 {
-                    break;
-                }
-                let io = st.tls.process_new_packets().map_err(|e| {
-                    if matches!(e, rustls::Error::InvalidCertificate(_)) {
-                        match py
-                            .import("ssl")
-                            .and_then(|m| m.getattr("SSLCertVerificationError"))
-                            .and_then(|t| t.call1((e.to_string(),)))
-                        {
-                            Ok(value) => PyErr::from_value(value),
-                            Err(error) => error,
-                        }
-                    } else {
-                        PyConnectionError::new_err(e.to_string())
-                    }
-                })?;
-                peer_closed |= io.peer_has_closed();
-                // rustls reports exactly how much plaintext is ready, so the
-                // destination can be sized once and filled with a plain read
-                // rather than grown-and-zeroed by read_to_end.
-                let want = io.plaintext_bytes_to_read();
-                if want > 0 {
-                    let pending = st.plaintext.len() - st.plaintext_used;
-                    ensure_pending_plaintext_capacity(pending, want)?;
-                    if st.plaintext_used > 0 {
-                        let used = st.plaintext_used;
-                        st.plaintext.copy_within(used.., 0);
-                        st.plaintext.truncate(pending);
-                        st.plaintext_used = 0;
-                    }
-                    let start = st.plaintext.len();
-                    st.plaintext.resize(start + want, 0);
-                    // `read` rather than `read_exact`: a short read advances
-                    // `used` by exactly what was copied, and the remainder is
-                    // re-reported by the next `plaintext_bytes_to_read()`, so
-                    // no already-consumed plaintext can be dropped.
-                    let read = {
-                        let State { tls, plaintext, .. } = &mut *st;
-                        tls.reader().read(&mut plaintext[start..start + want])
-                    };
-                    match read {
-                        Ok(n) => st.plaintext.truncate(start + n),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                        Err(e) => return Err(io_error(e)),
-                    }
-                }
-            }
-            if peer_closed {
-                st.peer_closed = true;
-            }
-            Ok(())
-        })();
-        match decoded {
-            Ok(()) => (),
-            Err(e) => return self.fail(py, e),
+        #[cfg(target_os = "linux")]
+        if self.state.borrow().arrivals.is_some() {
+            return self.receive_records(py, data);
         }
-        self.flush(py)?;
-        self.drain_plaintext(py)?;
-        self.finish_peer_close(py)
+        self.receive(py, data)
     }
 
     fn write(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {

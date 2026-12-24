@@ -16,6 +16,8 @@
 //! - Fire-and-forget send(), async recv() with optional receive_timeout
 //! - BufferedProtocol variant (NativeClientBuffered) sharing the same codec
 
+#[cfg(all(target_os = "linux", feature = "rustls-transport"))]
+mod arrival;
 mod client;
 mod codec;
 mod protocol;
@@ -63,6 +65,10 @@ pyo3::create_exception!(
 ///   Keeps TLS on this thread in Rust and takes ``rustls_ca_file`` in place of
 ///   ``ssl_context``; client-certificate auth is not implemented.
 ///
+/// ``packet_times`` sets ``WSMessage.arrival_time_ns`` from the kernel's receive
+/// time of each packet. It needs Linux, ``CAP_NET_RAW`` and the rustls backend,
+/// and holds 8 MiB of kernel memory per connection.
+///
 /// ``zero_copy_min_bytes`` sets the payload size at or above which received
 /// payloads are sliced from the receive buffer instead of copied (default 4096).
 /// A slice keeps its whole backing chunk alive -- tens of KiB per read -- so a
@@ -77,7 +83,7 @@ pyo3::create_exception!(
 /// ``bytes`` on receipt) if you queue raw payloads deeply -- leaving the
 /// default will not bound retention for messages that take the slicing path.
 #[pyfunction]
-#[pyo3(signature = (uri, *, headers=None, subprotocols=None, ssl_context=None, connect_timeout=None, receive_timeout=None, proxy=None, compression=false, on_message=None, tls_backend="auto", rustls_ca_file=None, zero_copy_min_bytes=None))]
+#[pyo3(signature = (uri, *, headers=None, subprotocols=None, ssl_context=None, connect_timeout=None, receive_timeout=None, proxy=None, compression=false, on_message=None, tls_backend="auto", rustls_ca_file=None, zero_copy_min_bytes=None, packet_times=false))]
 #[allow(clippy::too_many_arguments)]
 fn connect<'py>(
     py: Python<'py>,
@@ -93,6 +99,7 @@ fn connect<'py>(
     tls_backend: &str,
     rustls_ca_file: Option<String>,
     zero_copy_min_bytes: Option<usize>,
+    packet_times: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let zero_copy_min = zero_copy_min_bytes.unwrap_or(ZERO_COPY_MIN_PAYLOAD);
     let (scheme, host, port, path) = parse_ws_uri(&uri)?;
@@ -104,6 +111,18 @@ fn connect<'py>(
     if rustls_ca_file.is_some() && tls_backend != "rustls" {
         return Err(PyValueError::new_err(
             "rustls_ca_file requires tls_backend=\"rustls\"",
+        ));
+    }
+    if packet_times && !use_rustls {
+        return Err(PyValueError::new_err(
+            "packet_times requires a wss:// URI with tls_backend=\"rustls\"",
+        ));
+    }
+    // Proxy negotiation reads from the same TCP stream, which would shift every
+    // stream offset the packet times are matched on.
+    if packet_times && proxy.is_some() {
+        return Err(PyValueError::new_err(
+            "packet_times does not support a proxy",
         ));
     }
     let headers = headers.unwrap_or_default();
@@ -137,6 +156,7 @@ fn connect<'py>(
             zero_copy_min,
             next_frame_needed: None,
             read_time_ns: 0,
+            arrival_time_ns: None,
             write_queue: VecDeque::new(),
             loop_ref: None,
             transport_write: None,
@@ -175,6 +195,7 @@ fn connect<'py>(
                 client_obj.extract::<Py<NativeClient>>(py)?,
                 host.clone(),
                 rustls_ca_file,
+                packet_times,
             )?,
         )?
         .into_any()

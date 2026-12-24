@@ -26,6 +26,10 @@ express `.postN`.
 - **`WSMessage.read_time_ns`**, the wall-clock time of the socket read that
   completed the message. A consumer that falls behind can still tell when each
   message reached the process.
+- **`connect(packet_times=True)`** and **`WSMessage.arrival_time_ns`**, the
+  kernel's receive time of the packet that completed the message. It stays
+  accurate while the process is waiting for a CPU. Linux and the rustls backend
+  only; needs `CAP_NET_RAW`.
 
 ## [0.7.10.post3] - 2026-09-26
 
