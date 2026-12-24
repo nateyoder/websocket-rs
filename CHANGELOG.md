@@ -25,7 +25,8 @@ express `.postN`.
 
 - **`WSMessage.read_time_ns`**, the wall-clock time of the socket read that
   completed the message. A consumer that falls behind can still tell when each
-  message reached the process.
+  message reached the process. With asyncio or aiofastnet TLS it is the time the
+  decrypted data was delivered; the rustls transport takes it before decryption.
 
 ## [0.7.10.post3] - 2026-09-26
 
