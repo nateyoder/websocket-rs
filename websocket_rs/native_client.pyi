@@ -42,6 +42,17 @@ class WSMessage:
         in the kernel before the event loop read them. It is not monotonic.
         """
 
+    @property
+    def arrival_time_ns(self) -> int | None:
+        """Wall-clock Unix time in nanoseconds at which the kernel received the
+        packet that completed this message. If an earlier packet was lost or
+        delayed, that is the packet that filled the gap.
+
+        Unlike :attr:`read_time_ns` it excludes the time the bytes waited for this
+        process to run. ``None`` unless the connection was opened with
+        ``packet_times=True``, or when that packet was not captured.
+        """
+
     def __len__(self) -> int: ...
     def __bytes__(self) -> bytes: ...
     def __getitem__(self, key: int | slice) -> int | bytes: ...
@@ -157,6 +168,7 @@ async def connect(
     tls_backend: str = "auto",
     rustls_ca_file: str | None = None,
     zero_copy_min_bytes: int | None = None,
+    packet_times: bool = False,
 ) -> NativeClient:
     """Connect to ``uri`` (``ws://`` or ``wss://``) and complete the handshake.
 
@@ -229,6 +241,11 @@ async def connect(
       with everything copied. Lower it when payloads are consumed and dropped
       promptly; raise it past your typical message size (or convert payloads
       to ``bytes`` on receipt) if you queue raw payloads deeply.
+    - ``packet_times`` fills :attr:`WSMessage.arrival_time_ns` by capturing the
+      headers of the connection's incoming packets. It needs Linux,
+      ``tls_backend="rustls"`` over ``wss://`` and no proxy, or it raises
+      ``ValueError``; and ``CAP_NET_RAW``, or it raises ``PermissionError``. Each
+      connection holds 8 MiB of kernel memory for captures.
     """
     ...
 

@@ -299,6 +299,107 @@ async def test_tls_messages_carry_their_read_time(backend, certs):
             ws.close()
 
 
+async def test_packet_times_separate_messages_that_one_read_returns(certs):
+    """The kernel merges waiting packets, so the socket's own stamp cannot tell these apart."""
+    if not _rustls_available() or sys.platform != "linux":
+        pytest.skip("packet times need Linux and the rustls backend")
+    cert, key, ca_cert = certs
+    sent = []
+
+    async def two_messages(ws):
+        await ws.recv()
+        for payload in ("first", "second"):
+            sent.append(time.time_ns())
+            await ws.send(payload)
+            await asyncio.sleep(0.2)
+        await ws.wait_closed()
+
+    async with _Peer(cert, key, handler=two_messages) as peer:
+        try:
+            ws = await connect(
+                peer.url,
+                connect_timeout=10,
+                packet_times=True,
+                **_backend_kwargs("rustls", ca_cert),
+            )
+        except PermissionError:
+            pytest.skip("packet times need CAP_NET_RAW")
+        try:
+            ws.send("go")
+            ws.pause_reading()
+            await asyncio.sleep(0.6)
+            resumed = time.time_ns()
+            ws.resume_reading()
+            messages = [await asyncio.wait_for(ws.recv(), RECV_TIMEOUT) for _ in sent]
+        finally:
+            ws.close()
+    first, second = messages
+    assert min(first.read_time_ns, second.read_time_ns) >= resumed
+    assert sent[0] <= first.arrival_time_ns < sent[1] <= second.arrival_time_ns < resumed
+
+
+async def test_messages_held_back_by_a_pause_keep_their_own_packet_times(certs):
+    if not _rustls_available() or sys.platform != "linux":
+        pytest.skip("packet times need Linux and the rustls backend")
+    cert, key, ca_cert = certs
+    sent = []
+
+    async def three_messages(ws):
+        await ws.recv()
+        for payload in ("first", "second", "third"):
+            sent.append(time.time_ns())
+            await ws.send(payload)
+            await asyncio.sleep(0.2)
+        await ws.wait_closed()
+
+    received = []
+    done = asyncio.Event()
+
+    def on_message(message):
+        received.append(message)
+        if len(received) == 1:
+            # The read that carried this message also carried the other two.
+            ws.pause_reading()
+            asyncio.get_running_loop().call_later(0.1, ws.resume_reading)
+        if len(received) == 3:
+            done.set()
+
+    async with _Peer(cert, key, handler=three_messages) as peer:
+        try:
+            ws = await connect(
+                peer.url,
+                connect_timeout=10,
+                packet_times=True,
+                on_message=on_message,
+                **_backend_kwargs("rustls", ca_cert),
+            )
+        except PermissionError:
+            pytest.skip("packet times need CAP_NET_RAW")
+        try:
+            ws.send("go")
+            ws.pause_reading()
+            await asyncio.sleep(0.8)
+            ws.resume_reading()
+            await asyncio.wait_for(done.wait(), RECV_TIMEOUT)
+        finally:
+            ws.close()
+    first, second, third = (message.arrival_time_ns for message in received)
+    assert sent[0] <= first < sent[1] <= second < sent[2] <= third
+
+
+@pytest.mark.parametrize(
+    ("uri", "kwargs"),
+    [
+        ("ws://127.0.0.1:1", {"tls_backend": "rustls"}),
+        ("wss://127.0.0.1:1", {"tls_backend": "asyncio"}),
+        ("wss://127.0.0.1:1", {"tls_backend": "rustls", "proxy": "socks5://127.0.0.1:1"}),
+    ],
+)
+async def test_packet_times_reject_connections_they_cannot_stamp(uri, kwargs):
+    with pytest.raises(ValueError):
+        await connect(uri, packet_times=True, **kwargs)
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 async def test_tls_round_trip(backend, certs):
     """Fragments, ordering and a multi-record payload, per backend."""
