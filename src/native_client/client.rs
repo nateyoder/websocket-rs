@@ -454,6 +454,8 @@ impl WSMessage {
 
     /// Wall-clock time, in nanoseconds since the Unix epoch, at which the
     /// event loop handed over the socket read that completed this message.
+    /// With asyncio or aiofastnet TLS that data is already decrypted, so the
+    /// time is later than the read itself.
     #[getter]
     fn arrival_time_ns(&self) -> Option<i64> {
         self.arrival_time_ns
@@ -1420,9 +1422,9 @@ impl NativeClient {
 
 // Helpers (non-pymethod)
 impl NativeClient {
-    /// Record that the event loop has just handed over a socket read. Every
-    /// transport calls this before decrypting or parsing, so the time excludes
-    /// that work.
+    /// Record that the event loop has just handed over received data. Every
+    /// transport calls this before parsing, and rustls before decrypting;
+    /// asyncio and aiofastnet TLS hand over data already decrypted.
     pub(super) fn mark_read(&self) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
