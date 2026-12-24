@@ -24,7 +24,7 @@ struct State {
     peer_closed: bool,
     terminal_error: Option<Py<PyAny>>,
     #[cfg(target_os = "linux")]
-    arrivals: Option<(super::arrival::ArrivalTap, super::arrival::Records)>,
+    arrivals: Option<super::arrival::Arrivals>,
 }
 
 const MAX_PENDING_PLAINTEXT: usize = 1024 * 1024;
@@ -102,8 +102,7 @@ impl RustlsTransport {
                 terminal_error: None,
                 #[cfg(target_os = "linux")]
                 arrivals: if packet_times {
-                    let tap = super::arrival::ArrivalTap::open()?;
-                    Some((tap, Default::default()))
+                    Some(super::arrival::Arrivals::open()?)
                 } else {
                     None
                 },
@@ -113,26 +112,19 @@ impl RustlsTransport {
 
     #[cfg(target_os = "linux")]
     fn receive_records(&self, py: Python<'_>, mut data: &[u8]) -> PyResult<()> {
-        if let Some((tap, _)) = self.state.borrow_mut().arrivals.as_mut() {
-            tap.poll();
+        if let Some(arrivals) = self.state.borrow_mut().arrivals.as_mut() {
+            arrivals.tap.poll();
         }
         while !data.is_empty() && !self.state.borrow().closing {
-            let (used, arrival) = {
+            let used = {
                 let mut st = self.state.borrow_mut();
-                let (tap, records) = st.arrivals.as_mut().unwrap();
-                let (used, complete) = records.next(data);
-                (
-                    used,
-                    if complete {
-                        tap.arrival_at(records.offset)
-                    } else {
-                        None
-                    },
-                )
+                let arrivals = st.arrivals.as_mut().unwrap();
+                let (used, complete) = arrivals.records.next(data);
+                if complete {
+                    arrivals.record = arrivals.tap.arrival_at(arrivals.records.offset);
+                }
+                used
             };
-            if let Some(inner) = self.state.borrow().inner.as_ref() {
-                inner.borrow(py).state.borrow_mut().arrival_time_ns = arrival;
-            }
             self.receive(py, &data[..used])?;
             data = &data[used..];
         }
@@ -195,6 +187,17 @@ impl RustlsTransport {
                         Ok(n) => st.plaintext.truncate(start + n),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
                         Err(e) => return Err(io_error(e)),
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let State {
+                            arrivals,
+                            plaintext,
+                            ..
+                        } = &mut *st;
+                        if let Some(arrivals) = arrivals {
+                            arrivals.pending.grew_to(plaintext.len(), arrivals.record);
+                        }
                     }
                 }
             }
@@ -319,7 +322,13 @@ impl RustlsTransport {
                         }
                     }
                 }
-                (chunk, st.inner.as_ref().map(|c| c.clone_ref(py)))
+                let inner = st.inner.as_ref().map(|c| c.clone_ref(py));
+                #[cfg(target_os = "linux")]
+                if let (Some(arrivals), Some(inner)) = (st.arrivals.as_mut(), &inner) {
+                    inner.borrow(py).state.borrow_mut().arrival_time_ns =
+                        arrivals.pending.deliver(take);
+                }
+                (chunk, inner)
             };
 
             if let (chunk, Some(inner)) = next {
@@ -410,7 +419,7 @@ impl RustlsTransport {
         let inner = {
             let mut st = slf.state.borrow_mut();
             #[cfg(target_os = "linux")]
-            if let Some((tap, _)) = st.arrivals.as_mut() {
+            if let Some(super::arrival::Arrivals { tap, .. }) = st.arrivals.as_mut() {
                 let port = |name: &str| -> PyResult<u16> {
                     transport
                         .bind(py)

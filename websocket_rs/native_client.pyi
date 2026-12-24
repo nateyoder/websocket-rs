@@ -45,7 +45,8 @@ class WSMessage:
     @property
     def arrival_time_ns(self) -> int | None:
         """Wall-clock Unix time in nanoseconds at which the kernel received the
-        packet that completed this message.
+        packet that completed this message. If an earlier packet was lost or
+        delayed, that is the packet that filled the gap.
 
         Unlike :attr:`read_time_ns` it excludes the time the bytes waited for this
         process to run. ``None`` unless the connection was opened with

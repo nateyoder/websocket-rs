@@ -51,6 +51,8 @@ struct Timeline {
     /// Sequence number of stream offset 0, and the end offset seen so far.
     base: Option<u32>,
     end: u64,
+    /// Everything before this offset has been asked for already.
+    read: u64,
     /// `(start, end, arrival)` stream ranges in order, without overlap.
     ranges: VecDeque<(u64, u64, i64)>,
 }
@@ -66,16 +68,42 @@ impl Timeline {
         let expected = base.wrapping_add(self.end as u32);
         let start = self.end as i64 + i64::from(segment.seq.wrapping_sub(expected) as i32);
         let end = start + segment.len as i64;
-        if end > self.end as i64 {
-            let start = start.max(self.end as i64) as u64;
-            self.ranges.push_back((start, end as u64, at));
-            self.end = end as u64;
+        if end > self.read as i64 {
+            self.fill(start.max(self.read as i64) as u64, end as u64, at);
         }
     }
 
-    /// Arrival of the packet holding the byte before stream offset `end`, or
-    /// `None` if it was not captured. Offsets must not decrease between calls.
+    /// Record the parts of `start..end` not seen before. TCP holds back what lies
+    /// beyond a gap until it is filled, so data already seen there arrives now.
+    fn fill(&mut self, start: u64, end: u64, at: i64) {
+        let mut from = start;
+        let mut index = self.ranges.partition_point(|range| range.1 <= start);
+        let mut first_new = None;
+        while from < end {
+            match self.ranges.get(index) {
+                Some(&(seen_from, seen_to, _)) if seen_from <= from => from = seen_to,
+                next => {
+                    let to = next.map_or(end, |range| range.0.min(end));
+                    self.ranges.insert(index, (from, to, at));
+                    first_new.get_or_insert(index);
+                    from = to;
+                }
+            }
+            index += 1;
+        }
+        if let Some(first_new) = first_new {
+            for range in self.ranges.range_mut(first_new..) {
+                range.2 = at;
+            }
+        }
+        self.end = self.end.max(end);
+    }
+
+    /// When the stream up to offset `end` had arrived, or `None` if the packet
+    /// holding the byte before it was not captured. Offsets must not decrease
+    /// between calls.
     fn arrival_at(&mut self, end: u64) -> Option<i64> {
+        self.read = end;
         while self.ranges.front().is_some_and(|range| range.1 < end) {
             self.ranges.pop_front();
         }
@@ -286,6 +314,50 @@ fn set<T>(fd: &OwnedFd, level: i32, name: i32, value: &T) -> std::io::Result<()>
     Ok(())
 }
 
+/// Which arrival time belongs to each stretch of plaintext not yet delivered.
+#[derive(Default)]
+pub(super) struct Pending {
+    delivered: u64,
+    /// `(end, arrival)` of each stretch, by plaintext offset.
+    ends: VecDeque<(u64, Option<i64>)>,
+}
+
+impl Pending {
+    /// The undelivered plaintext grew to `len` bytes; the new ones arrived `at`.
+    pub(super) fn grew_to(&mut self, len: usize, at: Option<i64>) {
+        self.ends.push_back((self.delivered + len as u64, at));
+    }
+
+    /// Deliver the next `len` bytes, returning the arrival of the last one.
+    pub(super) fn deliver(&mut self, len: usize) -> Option<i64> {
+        self.delivered += len as u64;
+        while self.ends.front().is_some_and(|end| end.0 < self.delivered) {
+            self.ends.pop_front();
+        }
+        self.ends.front()?.1
+    }
+}
+
+/// Everything needed to stamp one connection's messages.
+pub(super) struct Arrivals {
+    pub(super) tap: ArrivalTap,
+    pub(super) records: Records,
+    pub(super) pending: Pending,
+    /// Arrival of the TLS record being decrypted.
+    pub(super) record: Option<i64>,
+}
+
+impl Arrivals {
+    pub(super) fn open() -> std::io::Result<Self> {
+        Ok(Self {
+            tap: ArrivalTap::open()?,
+            records: Records::default(),
+            pending: Pending::default(),
+            record: None,
+        })
+    }
+}
+
 /// Splits a TLS byte stream at record ends.
 #[derive(Default)]
 pub(super) struct Records {
@@ -359,6 +431,33 @@ mod tests {
         assert_eq!(t.arrival_at(10), Some(100));
         assert_eq!(t.arrival_at(20), None);
         assert_eq!(t.arrival_at(30), Some(300));
+    }
+
+    #[test]
+    fn data_behind_a_lost_packet_arrives_when_the_gap_is_filled() {
+        let mut t = timeline(0);
+        t.add(&segment(0, 10), 100);
+        t.add(&segment(20, 10), 200);
+        t.add(&segment(40, 10), 300);
+        t.add(&segment(10, 10), 400);
+        t.add(&segment(50, 10), 500);
+        // One packet that overlaps known bytes on both sides of the last gap.
+        t.add(&segment(25, 20), 600);
+        assert_eq!(t.arrival_at(5), Some(100));
+        assert_eq!(t.arrival_at(20), Some(400));
+        assert_eq!(t.arrival_at(30), Some(400));
+        assert_eq!(t.arrival_at(35), Some(600));
+        assert_eq!(t.arrival_at(60), Some(600));
+    }
+
+    #[test]
+    fn a_late_copy_of_data_already_read_changes_nothing() {
+        let mut t = timeline(0);
+        // The packet for bytes 0..10 was not captured.
+        t.add(&segment(10, 10), 200);
+        assert_eq!(t.arrival_at(10), None);
+        t.add(&segment(0, 10), 900);
+        assert_eq!(t.arrival_at(20), Some(200));
     }
 
     #[test]
